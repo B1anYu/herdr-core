@@ -22,21 +22,21 @@ pub struct Target {
     pub sha256: String,
 }
 
-fn base() -> Result<String, RpcError> {
-    // `personal:` Never pull stock upstream builds over this fork unless a
-    // caller or test explicitly points HERDR_RELEASES_URL at a release feed.
-    let url = std::env::var("HERDR_RELEASES_URL").map_err(|_| {
-        RpcError::new(
-            "refused",
-            "this personal build does not update from releases.herdr.dev",
-            "build from the mesh branch and run hc update --from <binary>",
-        )
-    })?;
-    Ok(url.trim_end_matches('/').into())
+// `personal:` Point release lookups at this fork's feed instead of
+// releases.herdr.dev so cross-OS `hc machine add` and `hc update` stay on the
+// mesh build.
+const DEFAULT_RELEASES_URL: &str = "https://raw.githubusercontent.com/B1anYu/herdr-core/releases";
+
+fn base() -> String {
+    base_from(std::env::var("HERDR_RELEASES_URL").ok().as_deref())
+}
+
+fn base_from(override_url: Option<&str>) -> String {
+    override_url.unwrap_or(DEFAULT_RELEASES_URL).trim_end_matches('/').into()
 }
 
 fn unavailable(why: String) -> RpcError {
-    RpcError::new("unavailable", why, "check your connection; the releases are at releases.herdr.dev")
+    RpcError::new("unavailable", why, "check your connection; personal releases are at B1anYu/herdr-core")
 }
 
 fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
@@ -55,7 +55,7 @@ fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
 
 /// The latest release's list, or one version's.
 pub fn manifest(version: Option<&str>, scratch: &Path) -> Result<Manifest, RpcError> {
-    let base = base()?;
+    let base = base();
     let url = match version {
         Some(v) => format!("{base}/core/{v}/manifest.json"),
         None => format!("{base}/core/latest.json"),
@@ -152,4 +152,15 @@ impl Drop for Scratch {
 /// This machine as release targets name it: `linux-x86_64`, `macos-aarch64`.
 pub fn this_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_release_feed_points_at_personal_fork() {
+        assert_eq!(base_from(None), "https://raw.githubusercontent.com/B1anYu/herdr-core/releases");
+        assert_eq!(base_from(Some("https://example.test/")), "https://example.test");
+    }
 }

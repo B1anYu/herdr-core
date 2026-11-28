@@ -1,6 +1,7 @@
-# personal: builds this fork's hc for the machines it is deployed on and
-# uploads them as workflow artifacts. Upstream's release.yml publishes to
-# herdr.dev and signs with Azure; this one only builds the two targets we use.
+# personal: builds this fork's hc for the machines it is deployed on, publishes
+# the archives to GitHub Releases (`personal-v<version>`), and updates the
+# manifest feed on the `releases` branch (`core/<version>/manifest.json` and
+# `core/latest.json`).
 name: build personal
 
 on:
@@ -13,7 +14,7 @@ permissions:
 
 concurrency:
   group: build-personal-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   RUST_TOOLCHAIN: 1.95.0
@@ -58,7 +59,7 @@ jobs:
           "$bin" --version
           file "$bin" | grep -q 'static' || { file "$bin"; echo "not static"; exit 1; }
           mkdir -p dist
-          sh scripts/package "$bin" dist/herdr-core-${{ matrix.name }}-personal.tar.gz
+          sh scripts/package "$bin" dist/herdr-core-${{ matrix.name }}.tar.gz
       - name: Pack (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -72,11 +73,101 @@ jobs:
           Copy-Item crates/herdr-core/THIRD-PARTY-NOTICES stage/THIRD-PARTY-NOTICES/herdr-core.txt
           scripts/fetch-conpty.ps1 -Dest stage
           Copy-Item distribution/windows/* stage/THIRD-PARTY-NOTICES/
-          tar -a -cf dist/herdr-core-${{ matrix.name }}-personal.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
+          tar -a -cf dist/herdr-core-${{ matrix.name }}.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
           if ($LASTEXITCODE) { throw "zip failed" }
       - uses: actions/upload-artifact@v4
         with:
-          name: herdr-core-${{ matrix.name }}-personal
-          path: dist/herdr-core-${{ matrix.name }}-personal.*
+          name: herdr-core-${{ matrix.name }}
+          path: dist/herdr-core-${{ matrix.name }}.*
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
+          tag="personal-v${version}"
+          short_sha="${GITHUB_SHA:0:7}"
+          notes="Personal mesh build of herdr-core ${version} (${short_sha})."
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f "$tag" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$tag"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/herdr-core-*.tar.gz dist/herdr-core-*.zip --clobber
+            gh release edit "$tag" --title "personal v${version}" --notes "$notes"
+          else
+            gh release create "$tag" dist/herdr-core-*.tar.gz dist/herdr-core-*.zip \
+              --title "personal v${version}" --notes "$notes"
+          fi
+      - name: Build manifest
+        run: |
+          python3 - <<'PY' > dist/manifest.json
+          import hashlib, json, os, pathlib, re, sys
+
+          cargo = pathlib.Path("crates/herdr-core/Cargo.toml").read_text()
+          version = re.search(r'^version = "(.+)"', cargo, re.M).group(1)
+          api = pathlib.Path("crates/herdr-core/src/api.rs").read_text()
+          generation = int(re.search(r"pub const GENERATION: u32 = (\d+);", api).group(1))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"][:7]
+          tag = f"personal-v{version}"
+
+          dist = pathlib.Path("dist")
+          targets = {}
+          for f in sorted([*dist.glob("herdr-core-*.tar.gz"), *dist.glob("herdr-core-*.zip")]):
+              name = f.name.removeprefix("herdr-core-").removesuffix(".tar.gz").removesuffix(".zip")
+              targets[name] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{f.name}",
+                  "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+              }
+          if not targets:
+              sys.exit("manifest: no herdr-core archives found in dist/")
+
+          doc = {
+              "version": version,
+              "generation": generation,
+              "notes": f"personal herdr-core {version} ({sha})",
+              "targets": targets,
+          }
+          print(json.dumps(doc, indent=2))
+          PY
+          cat dist/manifest.json
+      - name: Update releases branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
+          short_sha="${GITHUB_SHA:0:7}"
+          work=$(mktemp -d)
+          cd "$work"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 "$remote" releases 2>/dev/null; then
+            git checkout -q -B releases FETCH_HEAD
+          else
+            git checkout -q --orphan releases
+          fi
+          mkdir -p "core/${version}"
+          cp "$GITHUB_WORKSPACE/dist/manifest.json" "core/${version}/manifest.json"
+          cp "$GITHUB_WORKSPACE/dist/manifest.json" "core/latest.json"
+          git add "core/${version}/manifest.json" "core/latest.json"
+          if ! git diff --cached --quiet; then
+            git commit -q -m "releases: herdr-core ${version} (${short_sha})"
+            git push "$remote" HEAD:refs/heads/releases
+          fi
