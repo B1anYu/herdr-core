@@ -358,7 +358,8 @@ fn parent_with_child_on_rohan(s: &Session, child: &str) -> (String, String) {
 
 #[test]
 fn a_child_on_another_machine_reports_back_to_its_parent() {
-    let (rohan, s) = with_rohan_env(&[("HC_QUIET_MS", "0")]);
+    let (rohan, mut s) = with_rohan_env(&[("HC_QUIET_MS", "0")]);
+    mesh_cfg(&mut s, 0, &[]);
     let (parent, child) = parent_with_child_on_rohan(&s, &script(&s, "r state=working; w go; exit 3"));
     let parent_there = get(&rohan, "t1")["parent"].as_str().unwrap().to_string();
     assert!(parent_there.ends_with(&format!("/{parent}")), "{parent_there}");
@@ -808,6 +809,7 @@ fn a_star_stops_at_the_machines_it_added() {
     std::fs::write(&via, format!("#!/bin/sh\nexec '{mid_ssh}' far \"$@\"\n")).unwrap();
     std::fs::set_permissions(&via, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     s.env.push(("HC_RECONNECT_MS".into(), "200".into()));
+    mesh_env(&mut s, 0);
     s.json(&["machine", "add", "mid"]);
     mid.json(&["machine", "add", "--via", &via.display().to_string(), "--name", "far"]);
     let local = run(&s, &["sleep", "100"]);
@@ -815,7 +817,7 @@ fn a_star_stops_at_the_machines_it_added() {
     run(&far, &["sleep", "100"]);
     wait_until("mid connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
 
-    // mesh_depth is 0 (no config): the machines added here, and no further.
+    // mesh_depth is 0: the machines added here, and no further.
     let mut got = addresses(&s.json(&["ls"]));
     got.sort();
     let mut want = vec![local, format!("mid/{there}")];

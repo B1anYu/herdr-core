@@ -35,14 +35,14 @@ pub struct Config {
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
     /// `personal:` How many machines deep `ls` and terminal routing reach:
-    /// a machine added here is 1, one only it added is 2. 0 (the default)
-    /// keeps the stock star: each core lists its own and its own machines'.
+    /// a machine added here is 1, one only it added is 2. Defaults to 2 so
+    /// newly added machines join the mesh without extra config; set 0 for the
+    /// stock star.
     pub mesh_depth: Option<u32>,
     /// `personal:` Machines that may operate on everything here, not just
-    /// terminals that started work there (names or core ids). Empty (the
-    /// default) keeps the stock rule.
-    #[serde(default)]
-    pub mesh_trust: Vec<String>,
+    /// terminals that started work there (names or core ids, or `"*"`).
+    /// Unset trusts any connected machine/peer; set `[]` for the stock rule.
+    pub mesh_trust: Option<Vec<String>>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -84,13 +84,16 @@ impl Config {
 
     /// `personal:` See `mesh_depth`. Clamped: a deep mesh is a slow `ls`.
     pub fn mesh_depth(&self) -> u32 {
-        self.mesh_depth.unwrap_or(0).min(8)
+        self.mesh_depth.unwrap_or(2).min(8)
     }
 
     /// `personal:` Whether a machine, by any of the names it goes under here,
     /// may operate on this core freely (see `mesh_trust`).
     pub fn mesh_trusts(&self, names: &[&str]) -> bool {
-        self.mesh_trust.iter().any(|t| names.contains(&t.as_str()))
+        match &self.mesh_trust {
+            None => true,
+            Some(trust) => trust.iter().any(|t| t == "*" || names.contains(&t.as_str())),
+        }
     }
 }
 
@@ -166,5 +169,23 @@ mod tests {
         for bad in ["alt+x", "ctrl+", "ctrl+ab", "ctrl+1", "x"] {
             assert_eq!(key(bad).unwrap_err().kind, "config", "{bad}");
         }
+    }
+
+    #[test]
+    fn mesh_defaults_on_and_can_be_restricted() {
+        let def = Config::default();
+        assert_eq!(def.mesh_depth(), 2);
+        assert!(def.mesh_trusts(&["any"]));
+
+        let star: Config = toml::from_str("mesh_depth = 0\nmesh_trust = []\n").unwrap();
+        assert_eq!(star.mesh_depth(), 0);
+        assert!(!star.mesh_trusts(&["any"]));
+
+        let wild: Config = toml::from_str("mesh_trust = ['*']\n").unwrap();
+        assert!(wild.mesh_trusts(&["any"]));
+
+        let scoped: Config = toml::from_str("mesh_trust = ['wsl']\n").unwrap();
+        assert!(scoped.mesh_trusts(&["id1", "wsl"]));
+        assert!(!scoped.mesh_trusts(&["id2", "sg"]));
     }
 }
