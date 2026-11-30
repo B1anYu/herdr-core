@@ -93,7 +93,8 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
         true => ". ".to_string(),
         false => format!(". Last lines:\n{}\n", last.join("\n")),
     };
-    format!("<hc>{address}{name} {what}{gap}{look}: hc read {address}</hc>")
+    // `personal:` Plain bracket prefix instead of `<hc>...</hc>` XML tags.
+    format!("[{address}{name}] {what}{gap}{look}: hc read {address}")
 }
 
 impl Core {
@@ -149,16 +150,17 @@ impl Core {
         let sender = from.and_then(parse_id).filter(|f| *f != to).and_then(|f| st.reg.terminals.get(&f));
         let target = st.reg.terminals.get(&to);
         // A child on another machine calling back (`rohan/t7`), not a shell there (`rohan/ppid:12`).
+        // `personal:` Plain bracket prefix instead of `<hc from="...">...</hc>` XML tags.
         if let Some(afar) = from.filter(|f| f.rsplit_once('/').is_some_and(|(_, local)| parse_id(local).is_some()))
             && target.is_some_and(|t| t.reported)
         {
-            return format!("<hc from=\"{afar}\">{text}</hc>");
+            return format!("[from {afar}] {text}");
         }
         match sender.filter(|s| s.reported && target.is_some_and(|t| t.reported)) {
             Some(s) if reach => {
-                format!("<hc from=\"{}\" reach=\"hc send {} when done or stuck\">{text}</hc>", who(s), s.address)
+                format!("[from {} | reply: hc send {} when done or stuck] {text}", who(s), s.address)
             }
-            Some(s) => format!("<hc from=\"{}\">{text}</hc>", who(s)),
+            Some(s) => format!("[from {}] {text}", who(s)),
             None => text.to_string(),
         }
     }
@@ -327,26 +329,26 @@ mod tests {
         });
         t.status.as_mut().unwrap().state = "blocked".into();
         t.status.as_mut().unwrap().kind = Some("permission".into());
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer is blocked (permission). See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[]), "[t1 reviewer] is blocked (permission). See: hc read t1");
         t.status.as_mut().unwrap().state = "error".into();
         t.status.as_mut().unwrap().msg = format!("rate limited\n{}", "x".repeat(500));
         assert_eq!(
             note(t, "t1", &[]),
-            "<hc>t1 reviewer hit an error: rate limited. See: hc read t1</hc>",
+            "[t1 reviewer] hit an error: rate limited. See: hc read t1",
             "its first line"
         );
         t.status.as_mut().unwrap().msg.clear();
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer hit an error. See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[]), "[t1 reviewer] hit an error. See: hc read t1");
         r.finish(id, Some(3), None, "exited", 1);
         assert_eq!(
             note(&r.terminals[&id], "rohan/t1", &[]),
-            "<hc>rohan/t1 reviewer exited (exit 3). Read: hc read rohan/t1</hc>"
+            "[rohan/t1 reviewer] exited (exit 3). Read: hc read rohan/t1"
         );
         let last = last_lines("a\n\n  \nb\x1b[201~\tc\n");
         assert_eq!(last, ["a", "b[201~\tc"], "blanks and control characters dropped");
         assert_eq!(
             note(&r.terminals[&id], "t1", &last),
-            "<hc>t1 reviewer exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1</hc>"
+            "[t1 reviewer] exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1"
         );
     }
 

@@ -365,7 +365,7 @@ fn a_child_on_another_machine_reports_back_to_its_parent() {
 
     let said = rohan.cmd().env("HC_TERMINAL_ID", "t1").args(["send", &parent_there, "hi-parent"]).output().unwrap();
     assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
-    wait_until("the child's message", || text(&s, &parent).contains(&format!("<hc from=\"{child}\">hi-parent</hc>")));
+    wait_until("the child's message", || text(&s, &parent).contains(&format!("[from {child}] hi-parent")));
 
     let other = run(&s, &["sh", "-c", &script(&s, "r state=idle; cat")]);
     let prefix = parent_there.split('/').next().unwrap();
@@ -374,7 +374,7 @@ fn a_child_on_another_machine_reports_back_to_its_parent() {
 
     touch(&s, "go");
     wait_until("the exit note", || {
-        text(&s, &parent).contains(&format!("<hc>{child} exited (exit 3). Read: hc read {child}</hc>"))
+        text(&s, &parent).contains(&format!("[{child}] exited (exit 3). Read: hc read {child}"))
     });
 }
 
@@ -385,7 +385,7 @@ fn a_send_from_a_plain_shell_on_another_machine_arrives_as_is() {
     wait_until("the agent reports", || get(&s, &agent)["reported"] == true);
     s.json(&["send", &agent, "hello-plain"]);
     wait_until("the text", || text(&s, &agent).contains("hello-plain"));
-    assert!(!text(&s, &agent).contains("<hc"), "a shell is not an agent: {}", text(&s, &agent));
+    assert!(!text(&s, &agent).contains("[from "), "a shell is not an agent: {}", text(&s, &agent));
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn a_remote_templates_readiness_wait_leaves_its_child_able_to_report_back() {
         let parent_there = get(&rohan, local)["parent"].as_str().unwrap().to_string();
         let said = rohan.cmd().env("HC_TERMINAL_ID", local).args(["send", &parent_there, name]).output().unwrap();
         assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
-        wait_until("child reports back", || text(&s, &parent).contains(&format!("<hc from=\"{child}\">{name}</hc>")));
+        wait_until("child reports back", || text(&s, &parent).contains(&format!("[from {child}] {name}")));
     }
 }
 

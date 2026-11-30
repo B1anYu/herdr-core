@@ -88,7 +88,7 @@ fn a_quick_command_returns_its_output_and_exit_code_and_leaves_no_note() {
     assert_eq!(out.status.code(), Some(3), "the program's exit code");
     assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
     std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(!text(&s, &parent).contains("<hc>"), "it saw the exit itself: no note\n{}", text(&s, &parent));
+    assert!(!text(&s, &parent).contains("exited (exit 3)"), "it saw the exit itself: no note\n{}", text(&s, &parent));
 
     let (code, out) = hc(&s, &["run", "echo a && echo b | tr b c"]);
     assert_eq!(code, 0);
