@@ -602,6 +602,23 @@ fn goes_back(to: &To, m: &Machine) -> bool {
     }
 }
 
+/// `personal:` Qualify a caller arriving from machine `m` (`t3` -> `m/t3`),
+/// while preserving an origin prefix already attached by an earlier mesh hop
+/// (`far/t3` stays `far/t3`).
+fn qualify_machine_caller(m: &Machine, params: &mut Value) {
+    let Some(caller) = params["caller"].as_str() else { return };
+    let own = format!("{}/", m.id);
+    let own_name = format!("{}/", m.name);
+    let qualified = if let Some(rest) = caller.strip_prefix(&own).or_else(|| caller.strip_prefix(&own_name)) {
+        format!("{}/{rest}", m.name)
+    } else if caller.contains('/') {
+        return;
+    } else {
+        format!("{}/{caller}", m.name)
+    };
+    params["caller"] = qualified.into();
+}
+
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
 async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value) {
@@ -615,6 +632,7 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
     // may always ask what is around, even when it may not touch anything.
     let lists = method == "terminal.list" || method == "machine.list";
     if method != "notes" && (trusted || lists) {
+        qualify_machine_caller(&m, &mut params);
         let routed = crate::remote::route(&core, None, method, &params).await;
         match routed {
             Ok(Some((to, params))) => {
@@ -631,13 +649,6 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             // A trusted machine's call is a call like a peer's, not only a
             // callback into terminals that started work there.
             Ok(None) => {
-                let mut params = params.clone();
-                if let Some(caller) = params["caller"].as_str() {
-                    let own = format!("{}/", m.id);
-                    let own_name = format!("{}/", m.name);
-                    let rest = caller.strip_prefix(&own).or_else(|| caller.strip_prefix(&own_name)).unwrap_or(caller);
-                    params["caller"] = format!("{}/{rest}", m.name).into();
-                }
                 let call = crate::api::Call { core: &core, conn: None, plain: None, machine: Some(&m) };
                 let result = crate::api::dispatch(&call, method, params).await;
                 if let Some(id) = message.get("id") {
@@ -1145,9 +1156,11 @@ fn route_here(
         return Err(RpcError::new("denied", "that address points back to its caller", ""));
     }
     // Our callers travel by our id (the machine names them; see `from_peer`);
-    // a peer names callers from here itself.
+    // a peer names callers from here itself. A caller already carrying an
+    // origin machine prefix (`jp/t3`, relayed across the mesh) keeps it.
     if to.machine_id().is_some()
         && let Some(caller) = params["caller"].as_str()
+        && !caller.contains('/')
     {
         params["caller"] = format!("{}/{caller}", core.info.id).into();
     }

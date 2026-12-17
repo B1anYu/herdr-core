@@ -903,3 +903,36 @@ fn a_peer_not_in_mesh_trust_can_list_but_not_reach_other_machines() {
         s.hc(&["server", "stop"]);
     }
 }
+
+#[test]
+fn mesh_send_preserves_the_origin_machine_in_its_from_tag() {
+    let (mut far, mut hub, mut wsl) = (Session::new(), Session::new(), Session::new());
+    for s in [&mut far, &mut hub, &mut wsl] {
+        s.env.push(("HC_QUIET_MS".into(), "0".into()));
+    }
+    named_core(&hub, "hub");
+    named_core(&far, "sg");
+    named_core(&wsl, "wsl");
+    hub.env.push(fake_ssh(&hub, &[("wsl", &wsl), ("sg", &far)]));
+    hub.json(&["machine", "add", "wsl"]);
+    hub.json(&["machine", "add", "sg"]);
+    wait_until("hub's machines connected", || {
+        hub.json(&["machine", "ls"])["machines"].as_array().unwrap().iter().all(|m| m["state"] == "connected")
+    });
+
+    let sender = run(&wsl, &["sh", "-c", &script(&wsl, "r state=idle; cat")]);
+    let target = run(&far, &["sh", "-c", &script(&far, "r state=idle; while read -r l; do echo \"got:$l\"; done")]);
+    wait_until("both agents reported", || {
+        get(&wsl, &sender)["reported"] == true && get(&far, &target)["reported"] == true
+    });
+    let at_sg = format!("sg/{target}");
+    wait_until("sg visible from wsl", || addresses(&wsl.json(&["ls"])).contains(&at_sg));
+
+    let out = wsl.cmd().env("HC_TERMINAL_ID", &sender).args(["send", &at_sg, "hello-mesh"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    wait_until("origin tag preserved", || text(&far, &target).contains(&format!("got:[from wsl/{sender}] hello-mesh")));
+
+    for s in [&wsl, &hub, &far] {
+        s.hc(&["server", "stop"]);
+    }
+}
