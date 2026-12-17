@@ -80,13 +80,50 @@ pub(super) fn place(t: &Value) -> Option<String> {
     t["labels"]["where"].as_str().filter(|w| !w.is_empty()).map(Into::into)
 }
 
+/// `personal:` The terminal's title (OSC 0 or status title), when non-empty.
+pub(super) fn title(t: &Value) -> Option<&str> {
+    t["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| t["status"]["title"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn title_cell(t: &Value) -> String {
+    const MAX: usize = 40;
+    let Some(raw) = title(t) else { return String::new() };
+    let clean: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= MAX {
+        trimmed.to_owned()
+    } else {
+        let mut s: String = trimmed.chars().take(MAX - 1).collect();
+        s.push('\u{2026}');
+        s
+    }
+}
+
+/// `personal:` Case-insensitive substring match against identifying terminal fields.
+pub(super) fn matches_filter(t: &Value, filter: &str) -> bool {
+    let needle = filter.to_lowercase();
+    let has = |s: &str| s.to_lowercase().contains(&needle);
+    t["address"].as_str().is_some_and(has)
+        || t["name"].as_str().is_some_and(has)
+        || title(t).is_some_and(has)
+        || place(t).as_deref().is_some_and(has)
+        || has(&agent(t))
+        || t["template"].as_str().is_some_and(has)
+        || t["cwd"].as_str().is_some_and(has)
+        || t["foreground"]["cwd"].as_str().is_some_and(has)
+}
+
 /// One row per terminal, children under their parent: a status dot, the
-/// address, then name, agent, template and where (else folder) lined up, and
-/// the status. With `header`, a dim title row goes first (for `hc ls`; the
+/// address, then name, agent, template, where (else folder) and title lined up,
+/// and the status. With `header`, a dim title row goes first (for `hc ls`; the
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
-    const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
-    let cells: Vec<[String; 4]> = terminals
+    const TITLES: [&str; 5] = ["NAME", "AGENT", "TEMPLATE", "WHERE", "TITLE"];
+    let cells: Vec<[String; 5]> = terminals
         .iter()
         .map(|t| {
             let place = place(t).unwrap_or_else(|| folder(t));
@@ -95,18 +132,19 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
                 agent(t),
                 t["template"].as_str().unwrap_or_default().into(),
                 place,
+                title_cell(t),
             ]
         })
         .collect();
-    let widths: Vec<usize> = (0..4)
+    let widths: Vec<usize> = (0..5)
         .map(|c| match cells.iter().map(|row| row[c].chars().count()).max().unwrap_or(0) {
             0 => 0,
             w if header => w.max(TITLES[c].len()),
             w => w,
         })
         .collect();
-    // Template and folder are context: dimmed.
-    let line = |row: &[String], dim: [bool; 4], last: &str| {
+    // Template is context: dimmed.
+    let line = |row: &[String], dim: [bool; 5], last: &str| {
         let mut rest = String::new();
         for (c, cell) in row.iter().enumerate().filter(|(c, _)| widths[*c] > 0) {
             let pad = " ".repeat(widths[c] - cell.chars().count());
@@ -116,11 +154,11 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
         rest + &format!("\x1b[2m{last}\x1b[22m")
     };
     // Only built with a header: the widths fit the titles only then.
-    let title = (header && !terminals.is_empty()).then(|| picker::Item {
+    let title_row = (header && !terminals.is_empty()).then(|| picker::Item {
         value: String::new(),
         mark: " ".into(),
         head: String::new(),
-        rest: line(&TITLES.map(String::from), [true; 4], "STATUS"),
+        rest: line(&TITLES.map(String::from), [true; 5], "STATUS"),
         short: String::new(),
         tail: "\x1b[2mSTATUS\x1b[22m".into(),
         parent: None,
@@ -134,13 +172,13 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
             value: t["address"].as_str().unwrap_or_default().into(),
             mark: dot.into(),
             head: t["address"].as_str().unwrap_or("?").into(),
-            rest: line(&row, [false, false, true, false], &word),
+            rest: line(&row, [false, false, true, false, false], &word),
             short,
             tail: format!("\x1b[2m{word}\x1b[22m"),
             parent: t["parent"].as_str().map(Into::into),
         }
     });
-    title.into_iter().chain(rows).collect()
+    title_row.into_iter().chain(rows).collect()
 }
 
 /// The facts an agent acts on; `hc get` has the full record.
@@ -155,6 +193,9 @@ pub(super) fn short(t: &Value) -> Value {
     out.insert("agent".into(), agent(t).into());
     if let Some(place) = place(t) {
         out.insert("where".into(), place.into());
+    }
+    if let Some(title) = title(t) {
+        out.insert("title".into(), title.into());
     }
     Value::Object(out)
 }
@@ -264,9 +305,15 @@ pub(super) fn describe(t: &Value) -> String {
         .flatten()
         .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
         .collect();
+    let address = t["address"].as_str().unwrap_or("?");
+    let mesh = t["mesh_address"]
+        .as_str()
+        .filter(|m| !m.is_empty() && *m != address)
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+    let title_line = title(t).map(|s| format!("\n  title: {s}")).unwrap_or_default();
     let mut description = format!(
-        "{} {}\n  name: {}\n  parent: {}\n  command: {}\n  cwd: {}\n  pid: {}\n  labels: {}",
-        t["address"].as_str().unwrap_or("?"),
+        "{address}{mesh} {}\n  name: {}{title_line}\n  parent: {}\n  command: {}\n  cwd: {}\n  pid: {}\n  labels: {}",
         summary(t),
         t["name"].as_str().unwrap_or("-"),
         t["parent"].as_str().unwrap_or("-"),

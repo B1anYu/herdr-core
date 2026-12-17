@@ -146,3 +146,36 @@ fn labels_need_a_key() {
     let Cmd::Label(p) = parsed(&["label", "t1", "gone="]) else { panic!() };
     assert_eq!(to(&p)["labels"], json!({"gone": ""}), "an empty value removes it");
 }
+
+#[test]
+fn ls_keeps_titles_and_filters_across_identifying_fields() {
+    let t = json!({
+        "address": "wsl/t4h",
+        "argv": ["claude"],
+        "cwd": "/home/u/herdr",
+        "state": "live",
+        "title": "herdr-core 发布配置与 window.rs",
+        "labels": {"where": "herdr / 4"},
+        "status": {"app": "claude-code", "state": "working"},
+    });
+    assert_eq!(short(&t)["title"], "herdr-core 发布配置与 window.rs");
+    assert!(picker::plain(&items(std::slice::from_ref(&t), true)[1].rest).contains("发布配置"));
+    assert!(matches_filter(&t, "发布配置"));
+    assert!(matches_filter(&t, "WINDOW.RS"));
+    assert!(matches_filter(&t, "wsl/t4h"));
+    assert!(matches_filter(&t, "herdr / 4"));
+    assert!(!matches_filter(&t, "unrelated"));
+
+    let local = json!({
+        "address": "t11",
+        "machine": "la",
+        "mesh_address": "la/t11",
+        "title": "DAG状态机",
+        "argv": ["claude"],
+        "state": "live",
+        "pid": 1,
+    });
+    let text = describe(&local);
+    assert!(text.starts_with("t11 (la/t11) "), "{text}");
+    assert!(text.contains("\n  title: DAG状态机\n"), "{text}");
+}

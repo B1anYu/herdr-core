@@ -856,6 +856,25 @@ pub fn called_there(st: &State, parent: &str) -> Option<String> {
     st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(_, p)| p.calls_me.clone())
 }
 
+/// `personal:` The machine name other cores in the mesh know this core by:
+/// what a connected peer calls us (`calls_me`, e.g. `la`), else a remembered
+/// peer's `calls_me`, else our own core name when we have machines added.
+pub fn mesh_name(core: &Core, st: &State) -> Option<String> {
+    if let Some(name) = st
+        .peers
+        .iter()
+        .filter(|(id, _)| st.peer_lines.contains_key(*id))
+        .map(|(_, p)| p.calls_me.as_str())
+        .find(|n| !n.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    if let Some(name) = st.peers.values().map(|p| p.calls_me.as_str()).find(|n| !n.is_empty()) {
+        return Some(name.to_owned());
+    }
+    (!st.machines.is_empty()).then(|| core.info.name.clone())
+}
+
 pub fn conn_key(conn: &Arc<Conn>) -> usize {
     Arc::as_ptr(conn) as usize
 }

@@ -936,3 +936,37 @@ fn mesh_send_preserves_the_origin_machine_in_its_from_tag() {
         s.hc(&["server", "stop"]);
     }
 }
+
+#[test]
+fn mesh_machine_reports_its_own_name_and_ls_filters_by_title() {
+    let (far, mut hub, wsl) = (Session::new(), Session::new(), Session::new());
+    named_core(&hub, "hub");
+    named_core(&far, "sg-host");
+    named_core(&wsl, "wsl-host");
+    hub.env.push(fake_ssh(&hub, &[("wsl", &wsl), ("sg", &far)]));
+    hub.json(&["machine", "add", "wsl"]);
+    hub.json(&["machine", "add", "sg"]);
+    wait_until("hub's machines connected", || {
+        hub.json(&["machine", "ls"])["machines"].as_array().unwrap().iter().all(|m| m["state"] == "connected")
+    });
+
+    let t = run(&wsl, &["sh", "-c", r#"printf '\033]0;herdr-core release feed\007'; sleep 100"#]);
+    wait_until("title recorded", || get(&wsl, &t)["title"] == "herdr-core release feed");
+
+    let got = wsl.json(&["get", &t]);
+    assert_eq!(got["machine"], "wsl", "{got}");
+    assert_eq!(got["mesh_address"], format!("wsl/{t}"), "{got}");
+    assert_eq!(wsl.json(&["machine", "ls"])["here"]["name"], "wsl");
+    assert_eq!(wsl.json(&["server", "status"])["mesh_name"], "wsl");
+
+    let filtered = far.json(&["ls", "release feed"]);
+    assert_eq!(filtered["here"], "sg", "{filtered}");
+    let rows = filtered["terminals"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{filtered}");
+    assert_eq!(rows[0]["address"], format!("wsl/{t}"), "{filtered}");
+    assert_eq!(rows[0]["title"], "herdr-core release feed", "{filtered}");
+
+    for s in [&wsl, &hub, &far] {
+        s.hc(&["server", "stop"]);
+    }
+}

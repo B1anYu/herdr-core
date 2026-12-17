@@ -410,10 +410,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json, human }
         }
         Cmd::Ls(p) => {
-            let r = call("terminal.list", to(&p))?;
+            let mut r = call("terminal.list", to(&p))?;
+            if let Some(filter) = p.filter.as_deref().filter(|f| !f.is_empty())
+                && let Some(ts) = r["terminals"].as_array_mut()
+            {
+                ts.retain(|t| matches_filter(t, filter));
+            }
             let human = table(&r);
             let rows: Vec<Value> = r["terminals"].as_array().into_iter().flatten().map(short).collect();
             let mut json = json!({"terminals": rows, "hidden_finished": r["hidden_finished"]});
+            if let Some(here) = r["here"].as_str().filter(|s| !s.is_empty()) {
+                json["here"] = here.into();
+            }
             if let Some(machines) = r["machines"].as_array().filter(|m| !m.is_empty()) {
                 let keep = |m: &Value| -> Value {
                     let fields = ["name", "state", "since_ms", "why"].into_iter();
@@ -554,9 +562,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 client::call(&stream, "server.status", json!({}))?
             };
             let id = r["core"]["id"].as_str().unwrap_or("?");
+            let core_name = r["core"]["name"].as_str().unwrap_or("?");
+            let mesh = r["mesh_name"]
+                .as_str()
+                .filter(|m| !m.is_empty() && *m != core_name)
+                .map(|m| format!(", mesh: {m}"))
+                .unwrap_or_default();
             let human = format!(
-                "core {} ({}) running, pid {}, up {}s",
-                r["core"]["name"].as_str().unwrap_or("?"),
+                "core {core_name} ({}{mesh}) running, pid {}, up {}s",
                 id.get(..8).unwrap_or(id),
                 r["pid"],
                 r["uptime_ms"].as_u64().unwrap_or(0) / 1000

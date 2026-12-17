@@ -161,6 +161,9 @@ pub struct StatusResult {
     pub keeps_running_after_logout: Option<bool>,
     /// Account for the administrator's loginctl enable-linger command.
     pub logout_linger_user: Option<String>,
+    /// `personal:` The name other cores in the mesh use for this machine, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_name: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -332,6 +335,11 @@ pub struct ListParams {
     #[serde(default, with = "label_map")]
     #[schemars(with = "BTreeMap<String, String>")]
     pub labels: Vec<Label>,
+    /// `personal:` Only terminals whose address, name, title, where, agent, template, or cwd contains this text (case-insensitive).
+    #[arg(value_name = "FILTER")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub filter: Option<String>,
     /// `personal:` How many more hops to reach past this core (0: just here).
     /// hc fills it in from `mesh_depth`; clients leave it out.
     #[arg(skip)]
@@ -368,6 +376,9 @@ pub struct MachineListParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct ListResult {
+    /// `personal:` This machine's name in the mesh (what peers call it), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub here: Option<String>,
     /// This machine's terminals, then each connected machine's (`machine/t7`).
     #[schemars(with = "Vec<Public>")]
     pub terminals: Vec<serde_json::Value>,
@@ -376,6 +387,18 @@ pub struct ListResult {
     /// Machines added here and their lines: one that is not connected is
     /// listed here, not waited on.
     pub machines: Vec<crate::remote::MachineView>,
+}
+
+/// `personal:` A terminal's full record, with its mesh machine name and full
+/// cross-machine address when this core is part of a mesh.
+#[derive(Serialize, JsonSchema)]
+pub struct GetResult {
+    #[serde(flatten)]
+    pub terminal: Public,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_address: Option<String>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -833,8 +856,19 @@ pub struct MachineRenameParams {
     pub new_name: String,
 }
 
+/// `personal:` This machine's identity in the mesh.
+#[derive(Serialize, JsonSchema)]
+pub struct HereInfo {
+    pub name: String,
+    pub host: String,
+    pub id: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct MachineListResult {
+    /// `personal:` This machine's own name in the mesh (what peers call it), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub here: Option<HereInfo>,
     pub machines: Vec<crate::remote::MachineView>,
 }
 

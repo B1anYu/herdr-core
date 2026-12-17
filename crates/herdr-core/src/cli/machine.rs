@@ -81,22 +81,25 @@ pub(super) fn machine(
         }
         MachineCmd::Ls => {
             let r = call("machine.list", json!({}))?;
-            let rows: Vec<String> = r["machines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| {
-                    let session = m["session"].as_str().map(|x| format!(" session {x}")).unwrap_or_default();
-                    let state = line_state(m);
-                    let logout = if m["keeps_running_after_logout"] == false { "  ! stops at logout" } else { "" };
-                    format!(
-                        "{:<16} {state}{logout}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
-                        s(&m["name"]),
-                        s(&m["target"]),
-                        s(&m["version"])
-                    )
-                })
-                .collect();
+            let mut rows: Vec<String> = Vec::new();
+            if let Some(here) = r.get("here").filter(|v| v.is_object()) {
+                rows.push(format!(
+                    "{:<16} here  \x1b[2m{} \u{b7} this machine\x1b[22m",
+                    s(&here["name"]),
+                    s(&here["host"])
+                ));
+            }
+            rows.extend(r["machines"].as_array().into_iter().flatten().map(|m| {
+                let session = m["session"].as_str().map(|x| format!(" session {x}")).unwrap_or_default();
+                let state = line_state(m);
+                let logout = if m["keeps_running_after_logout"] == false { "  ! stops at logout" } else { "" };
+                format!(
+                    "{:<16} {state}{logout}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
+                    s(&m["name"]),
+                    s(&m["target"]),
+                    s(&m["version"])
+                )
+            }));
             let human =
                 if rows.is_empty() { "no machines yet: hc machine add <ssh-target>".into() } else { rows.join("\n") };
             Out { json: r, human }

@@ -87,7 +87,7 @@ methods! { Ctx<'_>;
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
         errors [];
-    "terminal.get" => terminal_get, TerminalParams => Public,
+    "terminal.get" => terminal_get, TerminalParams => GetResult,
         "One terminal's facts, live or finished.",
         errors ["not_found", "machine_unknown"];
     "terminal.kill" => terminal_kill, TerminalParams => Public,
@@ -219,6 +219,7 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
                 .count(),
         })
         .collect();
+    let mesh_name = crate::remote::mesh_name(core, &st);
     Ok(StatusResult {
         core: core.info.clone(),
         version: version(),
@@ -231,6 +232,7 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         installed_by: crate::client::installed_by().map(String::from),
         keeps_running_after_logout,
         logout_linger_user,
+        mesh_name,
     })
 }
 
@@ -344,9 +346,11 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             hidden_finished += r["hidden_finished"].as_u64().unwrap_or(0) as usize;
         }
     }
-    let machines: Vec<crate::remote::MachineView> = {
+    let (machines, here) = {
         let st = core.lock();
-        machines.iter().map(|m| crate::remote::view(&st, m)).collect()
+        let machines = machines.iter().map(|m| crate::remote::view(&st, m)).collect();
+        let here = (!from_afar(core)).then(|| crate::remote::mesh_name(core, &st)).flatten();
+        (machines, here)
     };
     // `personal:` One record per terminal: two ways to the same machine (a
     // mesh has diamonds) must not list it twice, and a way that comes back to
@@ -354,12 +358,18 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
     let mine = self_prefixes(core);
     dedupe(&mut terminals, &mine);
     core.flush_saved().await?;
-    Ok(ListResult { terminals, hidden_finished, machines })
+    Ok(ListResult { here, terminals, hidden_finished, machines })
 }
 
 /// `personal:` How this core can be named in an address, and so is itself.
 fn self_prefixes(core: Ctx<'_>) -> Vec<String> {
-    vec![core.core.info.id.clone(), core.core.info.name.clone()]
+    let mut names = vec![core.core.info.id.clone(), core.core.info.name.clone()];
+    if let Some(mesh) = crate::remote::mesh_name(core, &core.lock())
+        && !names.contains(&mesh)
+    {
+        names.push(mesh);
+    }
+    names
 }
 
 /// `personal:` One entry per terminal, in place: a record whose prefix names
@@ -395,12 +405,14 @@ fn dedupe(terminals: &mut Vec<serde_json::Value>, mine: &[String]) {
     *terminals = out;
 }
 
-async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<GetResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
-    let result = record(core, id).map(Public);
+    let terminal = record(core, id)?;
+    let machine = crate::remote::mesh_name(core, &core.lock());
+    let mesh_address = machine.as_ref().map(|m| format!("{m}/{}", terminal.address));
     core.flush_saved().await?;
-    result
+    Ok(GetResult { terminal: Public(terminal), machine, mesh_address })
 }
 
 async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
@@ -864,7 +876,17 @@ async fn machine_list(core: Ctx<'_>, p: MachineListParams) -> Result<MachineList
             }
         }
     }
-    Ok(MachineListResult { machines: out })
+    let here_info = (!afar)
+        .then(|| {
+            let st = core.lock();
+            crate::remote::mesh_name(core, &st).map(|name| HereInfo {
+                name,
+                host: core.info.name.clone(),
+                id: core.info.id.clone(),
+            })
+        })
+        .flatten();
+    Ok(MachineListResult { here: here_info, machines: out })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
