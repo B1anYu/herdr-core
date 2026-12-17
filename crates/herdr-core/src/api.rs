@@ -349,7 +349,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
     let (machines, here) = {
         let st = core.lock();
         let machines = machines.iter().map(|m| crate::remote::view(&st, m)).collect();
-        let here = (!from_afar(core)).then(|| crate::remote::mesh_name(core, &st)).flatten();
+        let here = (!afar).then(|| crate::remote::mesh_name(core, &st)).flatten();
         (machines, here)
     };
     // `personal:` One record per terminal: two ways to the same machine (a
