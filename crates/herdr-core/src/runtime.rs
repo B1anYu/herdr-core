@@ -500,7 +500,12 @@ impl Core {
             let reports = screen.take_status_reports();
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
             screen.set_xtversion(&rec.identity);
-            rec.title = screen.title();
+            // `personal:` After a crash (no snapshot), keep the saved title unless the
+            // replayed tail actually set a new one.
+            let screen_title = screen.title();
+            if exact || !screen_title.is_empty() {
+                rec.title = screen_title;
+            }
             if let Some(on) = relay.win32_input {
                 rec.win32_input = on;
             }
