@@ -178,12 +178,17 @@ impl Core {
         let reports = screen.take_status_reports();
         let title = screen.take_title_changed().then(|| screen.title());
         let full_screen = screen.alt_screen();
+        let bracketed_paste = screen.dec_mode(2004);
         // Before any repaint below, so it carries the mode this output just set.
         if let Some(on) = win32_input
             && let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.win32_input != on)
         {
             t.win32_input = on;
             self.save(st);
+        }
+        if let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.bracketed_paste != bracketed_paste) {
+            t.bracketed_paste = bracketed_paste;
+            self.save_soon();
         }
         let recovered = recovered.map(|(at, paint)| {
             let mut paint = paint_state(st, id, paint);

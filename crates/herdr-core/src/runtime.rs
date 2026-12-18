@@ -487,6 +487,12 @@ impl Core {
             };
             let exact = saved.is_some();
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
+            // `personal:` After a crash (no snapshot), seed bracketed paste from
+            // persisted state before replaying the tail, so a still-running TUI
+            // keeps mode 2004 unless the tail turned it back off.
+            if !exact && st.reg.terminals.get(&id).is_some_and(|t| t.bracketed_paste) {
+                screen.write(b"\x1b[?2004h");
+            }
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
             let mut relay = Relay::default();
             relay.feed(&mut screen, &tail);
@@ -509,6 +515,7 @@ impl Core {
             if let Some(on) = relay.win32_input {
                 rec.win32_input = on;
             }
+            rec.bracketed_paste = screen.dec_mode(2004);
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);

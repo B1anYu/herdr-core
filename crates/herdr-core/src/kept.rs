@@ -109,6 +109,7 @@ impl Core {
             t.title.clear();
             t.full_screen = false;
             t.win32_input = false;
+            t.bracketed_paste = false;
             t.printed = 0;
             t.screen = "exact".into();
             t.submit = None;

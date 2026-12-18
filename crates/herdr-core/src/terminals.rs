@@ -115,6 +115,10 @@ pub struct Terminal {
     /// viewer must hear it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub win32_input: bool,
+    /// `personal:` The program enabled bracketed paste (DEC mode 2004): saved
+    /// so crash recovery (no screen snapshot) does not fall back to raw paste.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bracketed_paste: bool,
     /// Crash-only cleanup token: used if its holder is lost, never on a normal end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -310,6 +314,7 @@ impl Registry {
                 printed: 0,
                 full_screen: false,
                 win32_input: false,
+                bracketed_paste: false,
                 seen_ms: None,
                 submit: new.template.as_ref().and_then(|t| t.submit.clone()),
                 stop: new.template.as_ref().and_then(|t| t.stop.clone()),
@@ -428,6 +433,7 @@ const PRIVATE: &[&str] = &[
     "printed",
     "full_screen",
     "win32_input",
+    "bracketed_paste",
     "afar",
     "last_cwd",
     "restart_env",
