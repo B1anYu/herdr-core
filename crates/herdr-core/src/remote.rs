@@ -744,6 +744,15 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
         old.close();
     }
     save_peers(core, &st);
+    drop(st);
+    // `personal:` Warm the mesh route table as soon as a peer dials in, so
+    // the first cross-machine call doesn't have to cold-discover over WAN.
+    if crate::config::load(&core.paths.config).unwrap_or_default().mesh_depth() > 0 {
+        let core = core.clone();
+        tokio::spawn(async move {
+            let _ = discover(&core).await;
+        });
+    }
 }
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
@@ -1007,6 +1016,44 @@ fn caller_trusted(core: &Core, st: &State, conn: Option<&Arc<Conn>>) -> bool {
     crate::config::load(&core.paths.config).unwrap_or_default().mesh_trusts(&[id.as_str(), name.as_str()])
 }
 
+/// `personal:` Timeout for a single mesh discovery / listing hop. A hub
+/// relaying over WAN SSH (plus its own downstream queries) can easily exceed
+/// 3 s on a single jitter spike; 10 s avoids silent empty `machines: []` and
+/// bogus `unknown machine` errors while still keeping dead hops bounded.
+pub const MESH_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `personal:` Format a `machine_unknown` error that accounts for mesh peers
+/// and learned mesh routes, instead of telling a spoke machine to run
+/// `hc machine add` when its hub timed out or is reconnecting.
+fn unknown_machine(st: &State, prefix: &str, discovery_timed_out: bool) -> RpcError {
+    if st.machines.is_empty() && st.mesh.is_empty() && !st.peers.is_empty() {
+        let peers: Vec<&str> = st.peers.values().map(|p| p.name.as_str()).collect();
+        let connected = !st.peer_lines.is_empty();
+        let hint = if discovery_timed_out {
+            format!("mesh discovery via {} timed out; retry or run `hc machine ls`", peers.join(", "))
+        } else if connected {
+            format!("connected via mesh peer {}; run `hc machine ls` to refresh routes", peers.join(", "))
+        } else {
+            format!("mesh peer {} is currently disconnected; wait for it to reconnect", peers.join(", "))
+        };
+        return RpcError::new("machine_unknown", format!("unknown machine {prefix:?}"), hint);
+    }
+    let mut names: Vec<&str> = st.machines.iter().map(|m| m.name.as_str()).collect();
+    for e in &st.mesh {
+        if !names.contains(&e.name.as_str()) {
+            names.push(e.name.as_str());
+        }
+    }
+    if names.is_empty() {
+        return crate::machines::unknown(&st.machines, prefix);
+    }
+    let mut hint = format!("machines: {}", names.join(", "));
+    if discovery_timed_out {
+        hint.push_str(" (mesh discovery timed out; retry)");
+    }
+    RpcError::new("machine_unknown", format!("unknown machine {prefix:?}"), hint)
+}
+
 /// What an address prefix names: this core (`None`), a machine, a peer, or a
 /// machine a mesh reaches through one of them.
 fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> {
@@ -1023,18 +1070,18 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
     // first showed it to us, under that neighbor's name for it.
     let found: Vec<&MeshEntry> = st.mesh.iter().filter(|e| e.id == prefix || e.name == prefix).collect();
     match found.as_slice() {
-        [] => Err(crate::machines::unknown(&st.machines, prefix)),
+        [] => Err(unknown_machine(st, prefix, false)),
         [entry] => match &entry.next {
             NextHop::Machine(id) => match st.machines.iter().find(|m| &m.id == id) {
                 Some(m) => Ok(Some(To::Mesh(Box::new(To::Machine(m.clone()))))),
-                None => Err(crate::machines::unknown(&st.machines, prefix)),
+                None => Err(unknown_machine(st, prefix, false)),
             },
             NextHop::Peer(id) => match st.peers.get(id) {
                 Some(p) => {
                     let peer = To::Peer { id: id.clone(), name: p.name.clone() };
                     Ok(Some(To::Mesh(Box::new(peer))))
                 }
-                None => Err(crate::machines::unknown(&st.machines, prefix)),
+                None => Err(unknown_machine(st, prefix, false)),
             },
         },
         _ => Err(RpcError::new(
@@ -1046,8 +1093,8 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
 }
 
 /// `personal:` Ask the neighbors what machines they know, and remember it.
-/// A mesh address nobody here knows may simply not have been shown to us yet.
-async fn discover(core: &Arc<Core>) {
+/// Returns `true` if any neighbor query timed out or failed to answer.
+async fn discover(core: &Arc<Core>) -> bool {
     let (machines, peers) = {
         let st = core.lock();
         let connected: Vec<Machine> = st
@@ -1065,7 +1112,7 @@ async fn discover(core: &Arc<Core>) {
         let (core, params) = (core.clone(), params.clone());
         asks.push(tokio::spawn(async move {
             let ask = forward(&core, &m, "machine.list", params);
-            let r = tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok);
+            let r = tokio::time::timeout(MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
             r.map(|r| (NextHop::Machine(m.id.clone()), r))
         }));
     }
@@ -1074,16 +1121,21 @@ async fn discover(core: &Arc<Core>) {
         let to = To::Peer { id: id.clone(), name };
         asks.push(tokio::spawn(async move {
             let ask = forward_to(&core, &to, "machine.list", params);
-            let r = tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok);
+            let r = tokio::time::timeout(MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
             r.map(|r| (NextHop::Peer(id.clone()), r))
         }));
     }
+    let mut missed = false;
     for ask in asks {
-        let Ok(Some((hop, r))) = ask.await else { continue };
+        let Ok(Some((hop, r))) = ask.await else {
+            missed = true;
+            continue;
+        };
         let views = r["machines"].as_array().cloned().unwrap_or_default();
         let mut st = core.lock();
         learn_mesh(core, &mut st, hop, &views);
     }
+    missed
 }
 
 /// Where a call goes: here (`None`), or elsewhere with the params to send,
@@ -1101,8 +1153,18 @@ pub async fn route(
             if e.kind == "machine_unknown"
                 && crate::config::load(&core.paths.config).unwrap_or_default().mesh_depth() > 0 =>
         {
-            discover(core).await;
-            route_here(core, conn, method, params)
+            let missed = discover(core).await;
+            route_here(core, conn, method, params).map_err(|err| {
+                if missed && err.kind == "machine_unknown" {
+                    let prefix = params["on"]
+                        .as_str()
+                        .or_else(|| params["terminal"].as_str().and_then(|t| t.split_once('/').map(|(p, _)| p)))
+                        .unwrap_or("?");
+                    unknown_machine(&core.lock(), prefix, true)
+                } else {
+                    err
+                }
+            })
         }
         other => other,
     }

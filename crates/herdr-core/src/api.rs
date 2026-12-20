@@ -318,7 +318,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
                 let (core, m, params) = (core.core.clone(), m.clone(), ask_params.clone());
                 tokio::spawn(async move {
                     let ask = crate::remote::forward(&core, &m, "terminal.list", params);
-                    tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok)
+                    tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok)
                 })
             })
             .collect()
@@ -336,7 +336,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             let to = crate::remote::To::Peer { id, name };
             asks.push(tokio::spawn(async move {
                 let ask = crate::remote::forward_to(&core, &to, "terminal.list", params);
-                tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok)
+                tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok)
             }));
         }
     }
@@ -842,7 +842,7 @@ async fn machine_list(core: Ctx<'_>, p: MachineListParams) -> Result<MachineList
                 let (core, params) = (core.core.clone(), params.clone());
                 tokio::spawn(async move {
                     let ask = crate::remote::forward(&core, &m, "machine.list", params);
-                    let r = tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok);
+                    let r = tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
                     r.map(|r| (crate::remote::NextHop::Machine(m.id.clone()), m.name.clone(), r))
                 })
             })
@@ -852,7 +852,7 @@ async fn machine_list(core: Ctx<'_>, p: MachineListParams) -> Result<MachineList
             let to = crate::remote::To::Peer { id: id.clone(), name: name.clone() };
             asked.push(tokio::spawn(async move {
                 let ask = crate::remote::forward_to(&core, &to, "machine.list", params);
-                let r = tokio::time::timeout(Duration::from_secs(3), ask).await.ok().and_then(Result::ok);
+                let r = tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
                 r.map(|r| (crate::remote::NextHop::Peer(id.clone()), name, r))
             }));
         }
