@@ -569,7 +569,6 @@ fn attaching_to_a_terminal_on_another_machine() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo ready; read l; echo got-$l; read l"]);
     let size = |s: &Session, t: &str| (get(s, t)["cols"].as_u64(), get(s, t)["rows"].as_u64());
-    let headless = size(&rohan, "t1");
 
     let mut v = Viewer::attach(&s, &t, 100, 30, json!({}));
     v.shows("ready");
@@ -577,7 +576,8 @@ fn attaching_to_a_terminal_on_another_machine() {
     v.typed(b"hi\r");
     v.shows("got-hi");
     drop(v);
-    wait_until("rohan's viewer gone", || size(&rohan, "t1") == headless);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(size(&rohan, "t1"), (Some(100), Some(30)), "detaching keeps the viewer's last size");
 
     let mut v = Viewer::attach(&s, &t, 80, 24, json!({}));
     v.typed(b"bye\r");

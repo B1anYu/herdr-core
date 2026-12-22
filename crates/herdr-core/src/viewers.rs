@@ -388,15 +388,20 @@ impl Core {
     }
 
     /// The most recently active typing viewer sets size and display facts;
-    /// with none, the terminal runs headless.
+    /// `personal:` when the last typing viewer leaves (e.g. WAN blip or app
+    /// restart), keep the terminal's current size instead of snapping back to
+    /// headless so disconnect/reconnect does not fire two SIGWINCHes.
     fn apply_size(&self, st: &mut State, id: u32) {
         let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
-        let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
+        let size = leader.map(|v| v.size);
         let display = leader.map(|v| v.display.clone());
         if !st.screens.contains_key(&id) {
             return;
         }
         self.apply_display(st, id, display.as_ref());
+        let Some((cols, rows)) = size else {
+            return;
+        };
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
         if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
             return;

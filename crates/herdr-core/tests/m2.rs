@@ -175,7 +175,8 @@ fn size_follows_the_last_active_typing_viewer() {
 
     drop(a);
     drop(b);
-    wait_until("headless again", || size(&s, &t) == (200, 120));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(size(&s, &t), (90, 20), "detaching the last viewer keeps the terminal's last size");
     drop(observer);
 }
 
@@ -547,5 +548,5 @@ fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     assert!(s.json(&["read", &outer])["text"].as_str().unwrap().contains("detached"));
     let rec: Value = s.json(&["get", &inner]);
     assert_eq!(rec["state"], "live");
-    wait_until("headless after detach", || size(&s, &inner) == (200, 120));
+    assert_eq!(size(&s, &inner), (90, 25), "detaching keeps the client's last size");
 }
