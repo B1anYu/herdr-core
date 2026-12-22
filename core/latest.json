@@ -1,15 +1,15 @@
 {
   "version": "0.1.21",
   "generation": 1,
-  "notes": "personal herdr-core 0.1.21 (7449197)",
+  "notes": "personal herdr-core 0.1.21 (27bf071)",
   "targets": {
     "linux-x86_64": {
       "url": "https://github.com/B1anYu/herdr-core/releases/download/personal-v0.1.21/herdr-core-linux-x86_64.tar.gz",
-      "sha256": "a9f5769d03db0ec39dc86bb341bd0c695522bd562f1fbb754c4a1b6e0d438e28"
+      "sha256": "10c0681f57b1d1aa89096e637fb9f4e431f2ea97e2e6f790c6298ecb69b66e82"
     },
     "windows-x86_64": {
       "url": "https://github.com/B1anYu/herdr-core/releases/download/personal-v0.1.21/herdr-core-windows-x86_64.zip",
-      "sha256": "b5556e25f39f76d124c2d4745fc6aeacb08323ad1fad3e2d26f2d98c113b7932"
+      "sha256": "ca2c65da5e1992c6030142324a1c81a567f3601b1639fd5edf766b5921baa4f8"
     }
   }
 }
