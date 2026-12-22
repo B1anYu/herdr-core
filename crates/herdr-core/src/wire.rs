@@ -114,13 +114,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 }
 
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
-#[derive(Default)]
 pub struct Conn {
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
     pub overflowed: tokio::sync::Notify,
     next_channel: std::sync::atomic::AtomicU32,
+    created: std::time::Instant,
+    last_sent_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Conn {
+    fn default() -> Self {
+        Self {
+            outbox: Default::default(),
+            wake: Default::default(),
+            overflowed: Default::default(),
+            next_channel: Default::default(),
+            created: std::time::Instant::now(),
+            last_sent_ms: Default::default(),
+        }
+    }
 }
 
 impl Conn {
@@ -130,6 +144,20 @@ impl Conn {
 
     pub fn new_channel(&self) -> u32 {
         self.next_channel.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Records that bytes were just written to the connection, so idle
+    /// heartbeats do not fire on an already-active link.
+    pub fn mark_sent(&self) {
+        let ms = self.created.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_sent_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long since the writer last put bytes on this connection.
+    pub fn idle_for(&self) -> std::time::Duration {
+        let now = self.created.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_sent_ms.load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_millis(now.saturating_sub(last))
     }
 
     /// Queue frames under the outbox lock, then wake the writer.

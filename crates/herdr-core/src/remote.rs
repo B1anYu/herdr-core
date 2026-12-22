@@ -71,6 +71,10 @@ impl Line {
         pending.clear();
     }
 
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f == name)
+    }
+
     /// A reply to one of our calls: to whoever waits for it.
     fn take_reply(&self, mut reply: Value) {
         let Some((waiter, sink)) = reply["id"].as_u64().and_then(|id| lock(&self.pending).remove(&id)) else { return };
@@ -256,6 +260,8 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
         task.abort();
     }
     st.mesh.retain(|e| e.next != NextHop::Machine(id.to_owned()));
+    invalidate_mesh_cache(st, &NextHop::Machine(id.to_owned()));
+    notify_mesh_changed(st);
     // Viewers waiting for it won't get it back.
     let waiting: Vec<(usize, u32)> = st.relayed.iter().filter(|(_, r)| r.machine == id).map(|(k, _)| *k).collect();
     for key in waiting {
@@ -331,15 +337,56 @@ async fn supervise(core: Arc<Core>, id: String) {
 }
 
 async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>) {
+    let mut unknown_checks = 0u32;
+    let mut false_checks = 0u32;
     loop {
-        if let Ok(status) = line.call(&m.name, "server.status", json!({}), Duration::from_secs(2)).await {
-            let mut st = core.lock();
-            let Some(saved) = st.machines.iter_mut().find(|saved| saved.id == m.id) else { return };
-            saved.keeps_running_after_logout = status["keeps_running_after_logout"].as_bool();
-            saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
-        }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let sleep_for = match line.call(&m.name, "server.status", json!({}), Duration::from_secs(2)).await {
+            Ok(status) => {
+                let mut st = core.lock();
+                let Some(saved) = st.machines.iter_mut().find(|saved| saved.id == m.id) else { return };
+                let keeps = status["keeps_running_after_logout"].as_bool();
+                saved.keeps_running_after_logout = keeps;
+                saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
+                // Remote systemd only re-checks linger every 60 s; once confirmed
+                // enabled (or unsupported), polling every 3 s wastes ~0.33 RPC/s.
+                match keeps {
+                    Some(true) => {
+                        unknown_checks = 0;
+                        false_checks = 0;
+                        Duration::from_secs(3600)
+                    }
+                    Some(false) => {
+                        unknown_checks = 0;
+                        false_checks = false_checks.saturating_add(1);
+                        match false_checks {
+                            1 => Duration::from_secs(15),
+                            2 => Duration::from_secs(60),
+                            _ => Duration::from_secs(300),
+                        }
+                    }
+                    None => {
+                        false_checks = 0;
+                        unknown_checks = unknown_checks.saturating_add(1);
+                        match unknown_checks {
+                            1 => Duration::from_secs(5),
+                            2 => Duration::from_secs(30),
+                            _ => Duration::from_secs(3600),
+                        }
+                    }
+                }
+            }
+            Err(_) => Duration::from_secs(60),
+        };
+        tokio::time::sleep(sleep_for).await;
     }
+}
+
+/// `personal:` Heartbeat interval requested on outbound machine lines.
+pub fn remote_heartbeat_every(cfg: &crate::config::Config) -> Duration {
+    if let Some(ms) = std::env::var("HC_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    cfg.heartbeat_interval()
 }
 
 /// Serves one open line until it closes.
@@ -349,6 +396,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     {
         let mut st = core.lock();
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
+        invalidate_mesh_cache(&mut st, &NextHop::Machine(m.id.clone()));
+        notify_mesh_changed(&st);
         for message in st.machine_outbox.remove(&m.id).unwrap_or_default() {
             line.message(&message);
         }
@@ -357,14 +406,30 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
     let refresh = refresh_status(core, m, &line);
     tokio::pin!(refresh);
+    let cfg = crate::config::load(&core.paths.config).unwrap_or_default();
+    let hb = remote_heartbeat_every(&cfg);
     // Everything that happens there, to keep its mirror here and tell subscribers.
     let id = line.next.fetch_add(1, Ordering::Relaxed);
     lock(&line.mirror).0 = id;
-    line.message(&json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": {}}));
+    line.message(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "events.subscribe",
+        "params": {"heartbeat_ms": hb.as_millis().min(u64::MAX as u128) as u64}
+    }));
     let mut stdin = d.stdin;
     let writer = tokio::spawn(async move {
+        let mut buf = Vec::new();
         while let Some(frame) = out.recv().await {
-            if stdin.write_all(&frame).await.is_err() {
+            buf.clear();
+            buf.extend_from_slice(&frame);
+            while buf.len() < 64 * 1024 {
+                match out.try_recv() {
+                    Ok(more) => buf.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            if stdin.write_all(&buf).await.is_err() {
                 return;
             }
         }
@@ -373,12 +438,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let mut stderr = d.stderr;
     let drain = tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
     // It sends heartbeats: a machine silent this long is stuck, not quiet.
-    let silence = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout()
-        + crate::server::heartbeat_every();
+    let silence = cfg.machine_timeout() + hb;
     // Silence is no bytes at all: a big frame on a slow link keeps flowing.
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);
     let mut sends = crate::server::Sends::default();
+    let mut mirror_unacked = 0usize;
     loop {
         let (channel, kind, payload) = tokio::select! {
             () = &mut refresh => break,
@@ -398,6 +463,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 match message["method"].as_str() {
                     None if message["id"] == mirror_call => {
                         lock(&line.mirror).1 = message["result"]["channel"].as_u64().map(|c| c as u32);
+                        mirror_unacked = 0;
                         mirror_replace(core, m, message["result"]["terminals"].as_array().cloned().unwrap_or_default());
                         if message["result"]["channel"].is_u64() {
                             // Docs are not in terminal snapshots: readers must refetch after a gap.
@@ -406,6 +472,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                     }
                     None => line.take_reply(message),
                     Some("$/cancelRequest") => sends.cancel(Some(&message["params"]["id"].to_string())),
+                    Some("$/meshChanged") => {
+                        invalidate_mesh_cache(&mut core.lock(), &NextHop::Machine(m.id.clone()));
+                    }
                     Some(_) => {
                         let cancelled = sends.track(&message);
                         drop(tokio::spawn(
@@ -418,7 +487,11 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             (0, _) => {}
             (there, wire::DATA) if lock(&line.mirror).1 == Some(there) => {
                 mirror_events(core, m, &line, &payload);
-                let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
+                mirror_unacked = mirror_unacked.saturating_add(payload.len());
+                if mirror_unacked >= viewers::CREDIT_BATCH {
+                    let batch = std::mem::take(&mut mirror_unacked).min(u32::MAX as usize) as u32;
+                    let _ = line.frames.send(wire::encode(there, wire::CREDIT, &batch.to_le_bytes()));
+                }
             }
             (there, wire::DATA) => {
                 if let Some((conn, here)) = lock(&line.streams).get(&there) {
@@ -449,6 +522,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         let mut st = core.lock();
         if matches!(st.lines.get(&m.id), Some(LineState::Connected(l)) if Arc::ptr_eq(l, &line)) {
             st.lines.insert(m.id.clone(), LineState::Connecting);
+            invalidate_mesh_cache(&mut st, &NextHop::Machine(m.id.clone()));
+            notify_mesh_changed(&st);
         }
     }
     // Calls still waiting on it fail now ("lost the line"), not at their deadline.
@@ -743,6 +818,8 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
     if let Some((_, old)) = st.peer_lines.insert(id.into(), (conn_key(conn), line)) {
         old.close();
     }
+    invalidate_mesh_cache(&mut st, &NextHop::Peer(id.into()));
+    notify_mesh_changed(&st);
     save_peers(core, &st);
     drop(st);
     // `personal:` Warm the mesh route table as soon as a peer dials in, so
@@ -778,12 +855,21 @@ pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
 
 pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
     let key = conn_key(conn);
-    core.lock().peer_lines.retain(|_, (k, line)| {
+    let mut st = core.lock();
+    let mut removed = Vec::new();
+    st.peer_lines.retain(|id, (k, line)| {
         if *k == key {
             line.close();
+            removed.push(id.clone());
         }
         *k != key
     });
+    if !removed.is_empty() {
+        for id in removed {
+            invalidate_mesh_cache(&mut st, &NextHop::Peer(id));
+        }
+        notify_mesh_changed(&st);
+    }
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
@@ -946,12 +1032,66 @@ impl To {
 }
 
 /// `personal:` The neighbor a mesh entry is reached through.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NextHop {
     /// A machine added here, by its core id.
     Machine(String),
     /// A core that dialed in, by its core id.
     Peer(String),
+}
+
+/// `personal:` How long a cached downstream `machine.list` reply stays fresh.
+/// Neighbors supporting `$/meshChanged` push invalidations immediately, so we
+/// can keep their cache warm much longer without stale topology.
+pub fn mesh_cache_ttl(supports_push: bool) -> Duration {
+    if let Some(ms) = std::env::var("HC_MESH_CACHE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    if supports_push { Duration::from_secs(1800) } else { Duration::from_secs(300) }
+}
+
+/// `personal:` Whether the live line for `hop` advertises `$/meshChanged`.
+pub fn hop_supports_mesh_push(st: &State, hop: &NextHop) -> bool {
+    match hop {
+        NextHop::Machine(id) => {
+            matches!(st.lines.get(id), Some(LineState::Connected(l)) if l.has_feature("mesh_changed"))
+        }
+        NextHop::Peer(id) => st.peer_lines.get(id).is_some_and(|(_, l)| l.has_feature("mesh_changed")),
+    }
+}
+
+/// `personal:` Drop cached downstream `machine.list` views for `hop`.
+pub fn invalidate_mesh_cache(st: &mut State, hop: &NextHop) {
+    st.mesh_list_cache.retain(|(h, _), _| h != hop);
+}
+
+/// `personal:` Tell connected neighbors supporting `mesh_changed` that our
+/// machine topology changed so they refresh on their next `machine.list`.
+pub fn notify_mesh_changed(st: &State) {
+    let notice = json!({"jsonrpc": "2.0", "method": "$/meshChanged", "params": {}});
+    for state in st.lines.values() {
+        if let LineState::Connected(line) = state
+            && line.has_feature("mesh_changed")
+        {
+            line.message(&notice);
+        }
+    }
+    for (_, line) in st.peer_lines.values() {
+        if line.has_feature("mesh_changed") {
+            line.message(&notice);
+        }
+    }
+}
+
+/// `personal:` Handle `$/meshChanged` from an inbound peer connection.
+pub fn mesh_changed_from_peer(core: &Core, conn: Option<&Arc<Conn>>) -> Result<Value, RpcError> {
+    if let Some(conn) = conn {
+        let mut st = core.lock();
+        if let Some((id, _)) = peer_on_in(&st, conn) {
+            invalidate_mesh_cache(&mut st, &NextHop::Peer(id));
+        }
+    }
+    Ok(json!({}))
 }
 
 /// `personal:` A machine past this core that a mesh learned about: its core
@@ -1133,6 +1273,7 @@ async fn discover(core: &Arc<Core>) -> bool {
         };
         let views = r["machines"].as_array().cloned().unwrap_or_default();
         let mut st = core.lock();
+        st.mesh_list_cache.insert((hop.clone(), 1), (std::time::Instant::now(), views.clone()));
         learn_mesh(core, &mut st, hop, &views);
     }
     missed

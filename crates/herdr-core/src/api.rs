@@ -23,6 +23,7 @@ pub const FEATURES: &[&str] = &[
     "automatic_input",
     "restart_environment",
     "mesh",
+    "mesh_changed",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -721,7 +722,8 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         (st.events.seq, terminals)
     };
     if let Some(channel) = channel {
-        crate::server::heartbeat(core.core.clone(), core.conn.expect("framed").clone(), channel);
+        let interval = crate::server::heartbeat_interval(p.heartbeat_ms);
+        crate::server::heartbeat(core.core.clone(), core.conn.expect("framed").clone(), channel, interval);
     }
     Ok(SubscribeResult { seq, terminals, channel })
 }
@@ -797,6 +799,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     }
     st.machines.push(machine.clone());
     crate::machines::save(&core.paths.state, &st.machines);
+    crate::remote::notify_mesh_changed(&st);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
@@ -825,7 +828,8 @@ async fn machine_list(core: Ctx<'_>, p: MachineListParams) -> Result<MachineList
         if let Some(m) = core.machine {
             seen.insert(m.id.clone());
         }
-        let params = json!({"depth": p.depth + 1, "seen": seen});
+        let next_depth = p.depth + 1;
+        let params = json!({"depth": next_depth, "seen": seen});
         let direct: Vec<_> = out
             .iter()
             .filter(|v| v.state == "connected")
@@ -836,31 +840,56 @@ async fn machine_list(core: Ctx<'_>, p: MachineListParams) -> Result<MachineList
             let st = core.lock();
             crate::remote::connected_peers(&st)
         };
-        let mut asked: Vec<_> = direct
-            .into_iter()
-            .map(|m| {
+        let mut cached = Vec::new();
+        let mut asked = Vec::new();
+        {
+            let st = core.lock();
+            for m in direct {
+                let hop = crate::remote::NextHop::Machine(m.id.clone());
+                let ttl = crate::remote::mesh_cache_ttl(crate::remote::hop_supports_mesh_push(&st, &hop));
+                if let Some((at, views)) = st.mesh_list_cache.get(&(hop.clone(), next_depth))
+                    && at.elapsed() < ttl
+                {
+                    cached.push((hop, m.name, views.clone()));
+                    continue;
+                }
                 let (core, params) = (core.core.clone(), params.clone());
-                tokio::spawn(async move {
+                asked.push(tokio::spawn(async move {
                     let ask = crate::remote::forward(&core, &m, "machine.list", params);
                     let r = tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
-                    r.map(|r| (crate::remote::NextHop::Machine(m.id.clone()), m.name.clone(), r))
-                })
-            })
-            .collect();
-        for (id, name) in peers.into_iter().filter(|(id, _)| !seen.contains(id)) {
-            let (core, params) = (core.core.clone(), params.clone());
-            let to = crate::remote::To::Peer { id: id.clone(), name: name.clone() };
-            asked.push(tokio::spawn(async move {
-                let ask = crate::remote::forward_to(&core, &to, "machine.list", params);
-                let r = tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
-                r.map(|r| (crate::remote::NextHop::Peer(id.clone()), name, r))
-            }));
+                    r.map(|r| (hop, m.name, r["machines"].as_array().cloned().unwrap_or_default()))
+                }));
+            }
+            for (id, name) in peers.into_iter().filter(|(id, _)| !seen.contains(id)) {
+                let hop = crate::remote::NextHop::Peer(id.clone());
+                let ttl = crate::remote::mesh_cache_ttl(crate::remote::hop_supports_mesh_push(&st, &hop));
+                if let Some((at, views)) = st.mesh_list_cache.get(&(hop.clone(), next_depth))
+                    && at.elapsed() < ttl
+                {
+                    cached.push((hop, name, views.clone()));
+                    continue;
+                }
+                let (core, params) = (core.core.clone(), params.clone());
+                let to = crate::remote::To::Peer { id, name: name.clone() };
+                asked.push(tokio::spawn(async move {
+                    let ask = crate::remote::forward_to(&core, &to, "machine.list", params);
+                    let r = tokio::time::timeout(crate::remote::MESH_LIST_TIMEOUT, ask).await.ok().and_then(Result::ok);
+                    r.map(|r| (hop, name, r["machines"].as_array().cloned().unwrap_or_default()))
+                }));
+            }
         }
         let mut seen: std::collections::BTreeSet<String> = out.iter().map(|v| v.machine.id.clone()).collect();
         seen.insert(here);
+        let mut collected = cached;
         for ask in asked {
-            let Ok(Some((hop, hop_name, r))) = ask.await else { continue };
-            let views = r["machines"].as_array().cloned().unwrap_or_default();
+            let Ok(Some((hop, hop_name, views))) = ask.await else { continue };
+            {
+                let mut st = core.lock();
+                st.mesh_list_cache.insert((hop.clone(), next_depth), (std::time::Instant::now(), views.clone()));
+            }
+            collected.push((hop, hop_name, views));
+        }
+        for (hop, hop_name, views) in collected {
             {
                 // `personal:` Remember the way, so a call can take it too.
                 let mut st = core.lock();
@@ -920,6 +949,7 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
     st.machines[i].name = p.new_name.clone();
     if p.new_name != p.machine {
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
+        crate::remote::notify_mesh_changed(&st);
     }
     crate::machines::save(&core.paths.state, &st.machines);
     Ok(st.machines[i].clone())

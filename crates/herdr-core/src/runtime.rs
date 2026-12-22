@@ -87,6 +87,9 @@ pub struct State {
     /// `personal:` Machines learned through the mesh, with the way there.
     /// Rebuilt from `machine.list` replies (and discovery), not kept on disk.
     pub mesh: Vec<crate::remote::MeshEntry>,
+    /// `personal:` Cached downstream `machine.list` replies per neighbor hop
+    /// and query depth, invalidated on topology change or reconnect.
+    pub mesh_list_cache: HashMap<(crate::remote::NextHop, u32), (Instant, Vec<serde_json::Value>)>,
     /// The line to each machine, by its core id, and the task keeping it up.
     pub lines: HashMap<String, crate::remote::LineState>,
     pub line_tasks: HashMap<String, tokio::task::AbortHandle>,

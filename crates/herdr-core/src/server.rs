@@ -271,6 +271,20 @@ pub fn heartbeat_every() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+/// `personal:` Heartbeat cadence for a framed event channel: an explicit env
+/// override (`HC_HEARTBEAT_MS`) wins (tests), else a caller-requested
+/// `heartbeat_ms` (clamped to 1..=300 s), else the legacy 15 s default so
+/// older hubs never time out a quiet line.
+pub fn heartbeat_interval(requested_ms: Option<u64>) -> std::time::Duration {
+    if let Some(ms) = std::env::var("HC_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return std::time::Duration::from_millis(ms);
+    }
+    match requested_ms {
+        Some(ms) => std::time::Duration::from_millis(ms.clamp(1_000, 300_000)),
+        None => std::time::Duration::from_millis(15_000),
+    }
+}
+
 /// A plain connection after `events.subscribe`: notifications only, until it closes.
 async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader, mut write: Writer) -> io::Result<()> {
     use std::sync::atomic::Ordering;
@@ -306,14 +320,22 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
     }
 }
 
-/// Heartbeats on a framed event channel until it is gone.
-pub fn heartbeat(core: Arc<Core>, conn: Arc<Conn>, channel: u32) {
+/// Heartbeats on a framed event channel until it is gone. Skips sending when
+/// the connection already put bytes on the wire within `interval` (activity
+/// resets the peer's silence timer on its own).
+pub fn heartbeat(core: Arc<Core>, conn: Arc<Conn>, channel: u32, interval: std::time::Duration) {
     tokio::spawn(async move {
+        let mut wait = interval;
         loop {
-            tokio::time::sleep(heartbeat_every()).await;
+            tokio::time::sleep(wait).await;
             let st = core.lock();
             if !core.subscribed(&st, &conn, channel) {
                 return;
+            }
+            let idle = conn.idle_for();
+            if idle + std::time::Duration::from_millis(20) < interval {
+                wait = interval.saturating_sub(idle);
+                continue;
             }
             let line = crate::events::heartbeat_line(st.events.seq);
             // Only into an empty queue: queued events already say it's alive, and a
@@ -323,21 +345,35 @@ pub fn heartbeat(core: Arc<Core>, conn: Arc<Conn>, channel: u32) {
                     out.data(channel, line.as_bytes());
                 }
             });
+            wait = interval;
         }
     });
 }
 
 /// Sends whatever the outbox hands out: control first, then streams by credit.
+/// Coalesces already-ready frames into a single write so SSH / pipe transport
+/// sends fewer small packets and compresses better.
 async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io::Result<()> {
+    let mut buf = Vec::new();
     loop {
         conn.wake.notified().await;
         core.prepare_repaints(&conn);
         loop {
-            let next = conn.outbox().next_frame();
-            match next {
-                Some(frame) => write.write_all(&frame).await?,
-                None => break,
+            buf.clear();
+            {
+                let mut out = conn.outbox();
+                while buf.len() < 64 * 1024 {
+                    match out.next_frame() {
+                        Some(frame) => buf.extend_from_slice(&frame),
+                        None => break,
+                    }
+                }
             }
+            if buf.is_empty() {
+                break;
+            }
+            write.write_all(&buf).await?;
+            conn.mark_sent();
         }
     }
 }
@@ -493,6 +529,7 @@ async fn handle(
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let result = match crate::remote::route(core, conn, method, &params).await {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
+        _ if method == "$/meshChanged" => crate::remote::mesh_changed_from_peer(core, conn),
         Ok(Some((to, params))) if method == "terminal.attach" => match (to.attach_machine(), conn) {
             (Some(machine), Some(conn)) => crate::remote::attach(core, conn, &machine, params).await,
             (Some(_), None) => Err(RpcError::new(

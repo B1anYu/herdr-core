@@ -149,6 +149,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
                 conn: conn.clone(),
                 machine: machine.id.clone(),
                 params: json!({"terminal": "t1"}),
+                unacked_credit: 0,
             },
         );
         assert!(relay_in(&core, &conn, 7, wire::AUTOMATIC_INPUT, b"\x1b"));
@@ -268,6 +269,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
             conn: conn.clone(),
             machine: machine.id.clone(),
             params: json!({"terminal": "t1"}),
+            unacked_credit: 0,
         },
     );
     drop(old_rx); // The viewer survives its old line.
@@ -392,4 +394,79 @@ fn the_line_lost_notice_shows_even_if_the_line_dropped_mid_sequence() {
     screen.write(b"\x1b_Gm=1;AAAA");
     screen.write(lost_notice("rohan").as_bytes());
     assert!(screen.plain_text().contains("[line to rohan lost"));
+}
+
+#[test]
+fn relayed_credit_is_batched_upstream_while_local_credit_is_immediate() {
+    let root =
+        crate::test_tmp().join(format!("hc-credit-batch-{}-{}", std::process::id(), crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| {
+        out.open(7);
+        assert!(out.data(7, &vec![b'x'; wire::WINDOW + 10]));
+        while out.next_frame().is_some() {}
+    });
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    core.lock().relayed.insert(
+        (conn_key(&conn), 7),
+        Relayed {
+            automatic_input: false,
+            line,
+            there: 9,
+            conn: conn.clone(),
+            machine: "remote".into(),
+            params: json!({"terminal": "t1"}),
+            unacked_credit: 0,
+        },
+    );
+    // Small credit unblocks the local viewer stream immediately without sending an upstream SSH frame.
+    assert!(relay_in(&core, &conn, 7, wire::CREDIT, &10u32.to_le_bytes()));
+    assert!(conn.outbox().next_frame().is_some(), "local viewer stream credited immediately");
+    assert!(rx.try_recv().is_err(), "small credit held for upstream batching");
+
+    // Once accrued credit reaches CREDIT_BATCH, one combined CREDIT frame goes upstream.
+    let rest = (viewers::CREDIT_BATCH as u32) - 10;
+    assert!(relay_in(&core, &conn, 7, wire::CREDIT, &rest.to_le_bytes()));
+    let frame = rx.try_recv().expect("batched upstream credit frame");
+    assert_eq!(frame, wire::encode(9, wire::CREDIT, &(viewers::CREDIT_BATCH as u32).to_le_bytes()));
+    assert!(rx.try_recv().is_err());
+
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mesh_cache_invalidation_drops_only_target_hop() {
+    let root =
+        crate::test_tmp().join(format!("hc-mesh-cache-{}-{}", std::process::id(), crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    {
+        let mut st = core.lock();
+        let now = std::time::Instant::now();
+        st.mesh_list_cache.insert((NextHop::Machine("jp".into()), 1), (now, vec![]));
+        st.mesh_list_cache.insert((NextHop::Machine("jp".into()), 2), (now, vec![]));
+        st.mesh_list_cache.insert((NextHop::Machine("sg".into()), 1), (now, vec![]));
+        invalidate_mesh_cache(&mut st, &NextHop::Machine("jp".into()));
+        assert!(!st.mesh_list_cache.contains_key(&(NextHop::Machine("jp".into()), 1)));
+        assert!(!st.mesh_list_cache.contains_key(&(NextHop::Machine("jp".into()), 2)));
+        assert!(st.mesh_list_cache.contains_key(&(NextHop::Machine("sg".into()), 1)));
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -12,7 +12,14 @@ pub struct Relayed {
     pub conn: Arc<Conn>,
     pub machine: String,
     pub params: Value,
+    /// `personal:` Consumed bytes credited locally but not yet flushed upstream,
+    /// so interactive bursts don't emit a reverse SSH packet per tiny chunk.
+    pub unacked_credit: usize,
 }
+
+/// `personal:` Batch upstream stream credit until this many bytes are consumed
+/// (25% of `wire::WINDOW`, leaving 192 KB open so throughput never stalls).
+pub(super) const CREDIT_BATCH: usize = wire::WINDOW / 4;
 
 /// Why an opted-in stream was refused: a hop on the way lost resize support.
 pub(super) const RESIZE_LOST: &str = "resize notifications lost";
@@ -53,7 +60,8 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         }
         match reply.and_then(|reply| reply["channel"].as_u64()) {
             Some(there) => {
-                st.relayed.insert((key, here), Relayed { line: line.clone(), there: there as u32, ..r });
+                st.relayed
+                    .insert((key, here), Relayed { line: line.clone(), there: there as u32, unacked_credit: 0, ..r });
             }
             None => {
                 st.relayed.remove(&(key, here));
@@ -100,7 +108,15 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             params["resize_notifications"] = enabled.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
-            let viewer = Relayed { automatic_input, line, there, conn: conn.clone(), machine: m.id.clone(), params };
+            let viewer = Relayed {
+                automatic_input,
+                line,
+                there,
+                conn: conn.clone(),
+                machine: m.id.clone(),
+                params,
+                unacked_credit: 0,
+            };
             core.lock().relayed.insert((conn_key(conn), here), viewer);
             r["channel"] = here.into();
             Ok(localize(core, &m.name, &[], r))
@@ -114,6 +130,25 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
 
 /// A viewer's frame for a relayed stream goes there. False: not relayed.
 pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u8]) -> bool {
+    // Read here: credit our local viewer stream at once, but batch upstream
+    // CREDIT frames across the remote link until CREDIT_BATCH bytes accrue.
+    if kind == wire::CREDIT && payload.len() == 4 {
+        let n = u32::from_le_bytes(payload.try_into().unwrap()) as usize;
+        let send = {
+            let mut st = core.lock();
+            let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
+            r.unacked_credit = r.unacked_credit.saturating_add(n);
+            (r.unacked_credit >= CREDIT_BATCH).then(|| {
+                let batch = std::mem::take(&mut r.unacked_credit).min(u32::MAX as usize) as u32;
+                (r.line.clone(), r.there, batch)
+            })
+        };
+        conn.with(|out| out.credit(here, n));
+        if let Some((line, there, batch)) = send {
+            let _ = line.frames.send(wire::encode(there, wire::CREDIT, &batch.to_le_bytes()));
+        }
+        return true;
+    }
     let r = {
         let mut st = core.lock();
         let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
@@ -128,10 +163,6 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         }
         r.clone()
     };
-    // Read here: our stream to the viewer may send more, and so may the one there to us.
-    if kind == wire::CREDIT && payload.len() == 4 {
-        conn.with(|out| out.credit(here, u32::from_le_bytes(payload.try_into().unwrap()) as usize));
-    }
     // While the line is down this goes nowhere: typing into a gap is lost, not queued.
     let _ = r.line.frames.send(wire::encode(r.there, kind, payload));
     true

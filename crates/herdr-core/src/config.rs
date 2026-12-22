@@ -34,6 +34,10 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+    /// `personal:` Seconds between idle heartbeats requested on machine lines
+    /// (default 55, clamped to 1..=300). Kept slightly under SSH
+    /// ServerAliveInterval (60s) so healthy lines avoid duplicate keepalives.
+    pub heartbeat_interval: Option<f64>,
     /// `personal:` How many machines deep `ls` and terminal routing reach:
     /// a machine added here is 1, one only it added is 2. Defaults to 2 so
     /// newly added machines join the mesh without extra config; set 0 for the
@@ -76,6 +80,12 @@ impl Config {
 
     pub fn machine_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0))
+    }
+
+    /// `personal:` Idle heartbeat cadence requested on remote machine lines.
+    pub fn heartbeat_interval(&self) -> std::time::Duration {
+        let secs = self.heartbeat_interval.filter(|s| s.is_finite() && *s >= 1.0).unwrap_or(55.0).min(300.0);
+        std::time::Duration::from_secs_f64(secs)
     }
 
     pub fn history_bytes(&self) -> usize {

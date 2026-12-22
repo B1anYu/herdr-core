@@ -514,6 +514,12 @@ pub struct SubscribeParams {
     #[serde(default, with = "label_map")]
     #[schemars(with = "BTreeMap<String, String>")]
     pub labels: Vec<Label>,
+    /// `personal:` Requested heartbeat interval in milliseconds for a framed
+    /// subscription; omitted keeps the default for older callers.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub heartbeat_ms: Option<u64>,
 }
 
 #[derive(Serialize, JsonSchema)]
