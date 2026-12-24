@@ -174,6 +174,12 @@ Use the returned address to wait/read it; don't launch a duplicate.
 `hc attach <t>` lets a person interact directly; Ctrl+\ detaches.
 `hc put <t> <file>` sends a file beside a terminal and prints its destination.
 `hc label <t> key=value` adds labels.
+Unlabeled `hc run` terminals stay out of Herdr spaces/tabs (independent or
+orphaned live terminals still appear under Detached in the Herdr Agents sidebar
+for peeking or keeping). To opt a terminal straight into a Herdr window space,
+pass `--label herdr.space=auto` (matches or creates a space on that machine by
+cwd) or `--label herdr.space=<space-id>` (with optional `herdr.tab=<tab-id>`),
+or add the label later with `hc label <t> herdr.space=auto`.
 
 ## Other machines and files
 
